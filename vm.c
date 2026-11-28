@@ -16,10 +16,33 @@ static Value clockNative(int argCount, Value* args) {
   return NUMBER_VAL((double)clock() / CLOCKS_PER_SEC);
 }
 
+static void closeUpvalues(Value* last);
+
+// Only for initVM(): the stack holds garbage until then.
 static void resetStack() {
   vm.stackTop = vm.stack;
   vm.frameCount = 0;
   vm.openUpvalues = NULL;
+}
+
+static void popTo(Value* newTop) {
+  while (vm.stackTop > newTop) pop();
+}
+
+// Abandon the whole call stack, dropping every count it owns.
+static void unwindStack() {
+  closeUpvalues(vm.stack);
+  popTo(vm.stack);
+  vm.frameCount = 0;
+}
+
+// Overwrite a slot that owns a count. Retain the new value first so
+// that assigning a value to itself can't free it.
+static void assignValue(Value* dest, Value value) {
+  Value old = *dest;
+  retainValue(value);
+  *dest = value;
+  releaseValue(old);
 }
 
 static void runtimeError(const char* format, ...) {
@@ -42,47 +65,46 @@ static void runtimeError(const char* format, ...) {
     }
   }
 
-  resetStack();
+  unwindStack();
 }
 
 static void defineNative(const char* name, NativeFn function) {
-  push(OBJ_VAL(copyString(name, (int)strlen(name))));
-  push(OBJ_VAL(newNative(function)));
-  tableSet(&vm.globals, AS_STRING(vm.stack[0]), vm.stack[1]);
-  pop();
-  pop();
+  // Fresh objects have a count of 0 and nothing can free them before
+  // the table retains them, so no need to park them on the stack.
+  ObjString* key = copyString(name, (int)strlen(name));
+  ObjNative* native = newNative(function);
+  tableSet(&vm.globals, key, OBJ_VAL(native));
 }
 
 void initVM() {
   resetStack();
   vm.objects = NULL;
   vm.bytesAllocated = 0;
-  vm.nextGC = 1024 * 1024;
-
-  vm.grayCount = 0;
-  vm.grayCapacity = 0;
-  vm.grayStack = NULL;
 
   initTable(&vm.globals);
-  initTable(&vm.strings);
+  initWeakTable(&vm.strings);
 
   defineNative("clock", clockNative);
 }
 
 void freeVM() {
+  unwindStack();
   freeTable(&vm.globals);
   freeTable(&vm.strings);
   freeObjects();
 }
 
 void push(Value value) {
+  retainValue(value);
   *vm.stackTop = value;
   vm.stackTop++;
 }
 
 Value pop() {
   vm.stackTop--;
-  return *vm.stackTop;
+  Value value = *vm.stackTop;
+  releaseValue(value);
+  return value;
 }
 
 static Value peek(int distance) {
@@ -116,8 +138,12 @@ static bool callValue(Value callee, int argCount) {
       case OBJ_NATIVE: {
         NativeFn native = AS_NATIVE(callee);
         Value result = native(argCount, vm.stackTop - argCount);
-        vm.stackTop -= argCount + 1;
+        // The result might be one of the arguments, so hold it while
+        // the callee and arguments are popped.
+        retainValue(result);
+        popTo(vm.stackTop - (argCount + 1));
         push(result);
+        releaseValue(result);
         return true;
       }
       default:
@@ -142,6 +168,9 @@ static ObjUpvalue* captureUpvalue(Value* local) {
 
   ObjUpvalue* createdUpvalue = newUpvalue(local);
   createdUpvalue->next = upvalue;
+  // The open-upvalue list owns a count, so the upvalue stays alive even
+  // if every closure that captured it dies while it is still open.
+  retainObject((Obj*)createdUpvalue);
 
   if (prevUpvalue == NULL) {
     vm.openUpvalues = createdUpvalue;
@@ -156,9 +185,18 @@ static void closeUpvalues(Value* last) {
   while (vm.openUpvalues != NULL &&
          vm.openUpvalues->location >= last) {
     ObjUpvalue* upvalue = vm.openUpvalues;
-    upvalue->closed = *upvalue->location;
-    upvalue->location = &upvalue->closed;
     vm.openUpvalues = upvalue->next;
+    upvalue->next = NULL;
+
+    // The stack slot is about to go away, so the upvalue takes its own
+    // count on the value it now stores itself.
+    upvalue->closed = *upvalue->location;
+    retainValue(upvalue->closed);
+    upvalue->location = &upvalue->closed;
+
+    // Off the open list: give back the list's count. This may free the
+    // upvalue if no closure refers to it anymore.
+    releaseObject((Obj*)upvalue);
   }
 }
 
@@ -177,9 +215,14 @@ static void concatenate() {
   chars[length] = '\0';
 
   ObjString* result = takeString(chars, length);
+
+  // Strings are interned, so `result` may be the very same object as
+  // one of the operands (e.g. "" + "x"). Hold it while popping them.
+  retainObject((Obj*)result);
   pop();
   pop();
   push(OBJ_VAL(result));
+  releaseObject((Obj*)result);
 }
 
 static InterpretResult run() {
@@ -237,7 +280,7 @@ static InterpretResult run() {
       }
       case OP_SET_LOCAL: {
         uint8_t slot = READ_BYTE();
-        frame->slots[slot] = peek(0);
+        assignValue(&frame->slots[slot], peek(0));
         break;
       }
       case OP_GET_GLOBAL: {
@@ -272,13 +315,14 @@ static InterpretResult run() {
       }
       case OP_SET_UPVALUE: {
         uint8_t slot = READ_BYTE();
-        *frame->closure->upvalues[slot]->location = peek(0);
+        assignValue(frame->closure->upvalues[slot]->location, peek(0));
         break;
       }
       case OP_EQUAL: {
-        Value b = pop();
-        Value a = pop();
-        push(BOOL_VAL(valuesEqual(a, b)));
+        bool equal = valuesEqual(peek(0), peek(1));
+        pop();
+        pop();
+        push(BOOL_VAL(equal));
         break;
       }
       case OP_GREATER:  BINARY_OP(BOOL_VAL, >); break;
@@ -300,9 +344,12 @@ static InterpretResult run() {
       case OP_SUBTRACT: BINARY_OP(NUMBER_VAL, -); break;
       case OP_MULTIPLY: BINARY_OP(NUMBER_VAL, *); break;
       case OP_DIVIDE:   BINARY_OP(NUMBER_VAL, /); break;
-      case OP_NOT:
-        push(BOOL_VAL(isFalsey(pop())));
+      case OP_NOT: {
+        bool falsey = isFalsey(peek(0));
+        pop();
+        push(BOOL_VAL(falsey));
         break;
+      }
       case OP_NEGATE:
         if (!IS_NUMBER(peek(0))) {
           runtimeError("Operand must be a number.");
@@ -311,8 +358,9 @@ static InterpretResult run() {
         push(NUMBER_VAL(-AS_NUMBER(pop())));
         break;
       case OP_PRINT: {
-        printValue(pop());
+        printValue(peek(0));
         printf("\n");
+        pop();
         break;
       }
       case OP_JUMP: {
@@ -345,12 +393,11 @@ static InterpretResult run() {
         for (int i = 0; i < closure->upvalueCount; i++) {
           uint8_t isLocal = READ_BYTE();
           uint8_t index = READ_BYTE();
-          if (isLocal) {
-            closure->upvalues[i] =
-                captureUpvalue(frame->slots + index);
-          } else {
-            closure->upvalues[i] = frame->closure->upvalues[index];
-          }
+          ObjUpvalue* upvalue = isLocal
+              ? captureUpvalue(frame->slots + index)
+              : frame->closure->upvalues[index];
+          closure->upvalues[i] = upvalue;
+          retainObject((Obj*)upvalue);
         }
         break;
       }
@@ -359,16 +406,21 @@ static InterpretResult run() {
         pop();
         break;
       case OP_RETURN: {
-        Value result = pop();
+        // Popping the callee's stack window can free the result (for
+        // example a string built by concatenation that only lives in
+        // a temporary), so hold it across the pops.
+        Value result = peek(0);
+        retainValue(result);
         closeUpvalues(frame->slots);
         vm.frameCount--;
+        popTo(frame->slots);  // May free the closure `frame` points at.
         if (vm.frameCount == 0) {
-          pop();
+          releaseValue(result);
           return INTERPRET_OK;
         }
 
-        vm.stackTop = frame->slots;
         push(result);
+        releaseValue(result);
         frame = &vm.frames[vm.frameCount - 1];
         break;
       }
@@ -386,9 +438,7 @@ InterpretResult interpret(const char* source) {
   ObjFunction* function = compile(source);
   if (function == NULL) return INTERPRET_COMPILE_ERROR;
 
-  push(OBJ_VAL(function));
-  ObjClosure* closure = newClosure(function);
-  pop();
+  ObjClosure* closure = newClosure(function);  // Retains the function.
   push(OBJ_VAL(closure));
   call(closure, 0);
 

@@ -29,9 +29,10 @@ typedef enum {
 
 struct Obj {
   ObjType type;
-  bool isMarked;
-  struct Obj* next;
-};
+  uint32_t refCount;   // Number of owning references to this object.
+  struct Obj* next;    // Intrusive doubly-linked list of every live
+  struct Obj* prev;    // object, so we can unlink in O(1) and still
+};                     // free leaked cycles at VM shutdown.
 
 typedef struct {
   Obj obj;

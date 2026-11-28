@@ -12,11 +12,27 @@ void initTable(Table* table) {
   table->count = 0;
   table->capacity = 0;
   table->entries = NULL;
+  table->weak = false;
+}
+
+void initWeakTable(Table* table) {
+  initTable(table);
+  table->weak = true;
 }
 
 void freeTable(Table* table) {
+  if (!table->weak) {
+    for (int i = 0; i < table->capacity; i++) {
+      Entry* entry = &table->entries[i];
+      if (entry->key == NULL) continue;
+      releaseValue(entry->value);
+      releaseObject((Obj*)entry->key);
+    }
+  }
+  bool weak = table->weak;
   FREE_ARRAY(Entry, table->entries, table->capacity);
   initTable(table);
+  table->weak = weak;
 }
 
 static Entry* findEntry(Entry* entries, int capacity,
@@ -86,8 +102,18 @@ bool tableSet(Table* table, ObjString* key, Value value) {
   bool isNewKey = entry->key == NULL;
   if (isNewKey && IS_NIL(entry->value)) table->count++;
 
+  Value old = entry->value;
+  if (!table->weak) {
+    // Retain the new references before releasing the old value, so
+    // overwriting a slot with itself can't free it.
+    retainValue(value);
+    if (isNewKey) retainObject((Obj*)key);
+  }
+
   entry->key = key;
   entry->value = value;
+
+  if (!table->weak && !isNewKey) releaseValue(old);
   return isNewKey;
 }
 
@@ -99,8 +125,16 @@ bool tableDelete(Table* table, ObjString* key) {
   if (entry->key == NULL) return false;
 
   // Place a tombstone in the entry.
+  ObjString* oldKey = entry->key;
+  Value oldValue = entry->value;
   entry->key = NULL;
   entry->value = BOOL_VAL(true);
+
+  // Release only once the table is back in a consistent state.
+  if (!table->weak) {
+    releaseValue(oldValue);
+    releaseObject((Obj*)oldKey);
+  }
   return true;
 }
 
@@ -131,22 +165,5 @@ ObjString* tableFindString(Table* table, const char* chars,
     }
 
     index = (index + 1) % table->capacity;
-  }
-}
-
-void tableRemoveWhite(Table* table) {
-  for (int i = 0; i < table->capacity; i++) {
-    Entry* entry = &table->entries[i];
-    if (entry->key != NULL && !entry->key->obj.isMarked) {
-      tableDelete(table, entry->key);
-    }
-  }
-}
-
-void markTable(Table* table) {
-  for (int i = 0; i < table->capacity; i++) {
-    Entry* entry = &table->entries[i];
-    markObject((Obj*)entry->key);
-    markValue(entry->value);
   }
 }

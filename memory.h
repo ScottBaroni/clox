@@ -20,9 +20,22 @@
     reallocate(pointer, sizeof(type) * (oldCount), 0)
 
 void* reallocate(void* pointer, size_t oldSize, size_t newSize);
-void markObject(Obj* object);
-void markValue(Value value);
-void collectGarbage();
+
+// Reference counting
+void retainObject(Obj* object);
+void releaseObject(Obj* object);
+
+// Frees an object that was allocated but never stored anywhere (count 0).
+void freeIfUnreferenced(Obj* object);
+
+static inline void retainValue(Value value) {
+  if (IS_OBJ(value)) retainObject(AS_OBJ(value));
+}
+
+static inline void releaseValue(Value value) {
+  if (IS_OBJ(value)) releaseObject(AS_OBJ(value));
+}
+
 void freeObjects();
 
 #endif

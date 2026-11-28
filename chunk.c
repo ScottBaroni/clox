@@ -35,8 +35,8 @@ void writeChunk(Chunk* chunk, uint8_t byte, int line) {
 }
 
 int addConstant(Chunk* chunk, Value value) {
-  push(value);
+  // The constant table owns a count on each object constant.
+  retainValue(value);
   writeValueArray(&chunk->constants, value);
-  pop();
   return chunk->constants.count - 1;
 }

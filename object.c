@@ -13,9 +13,11 @@
 static Obj* allocateObject(size_t size, ObjType type) {
   Obj* object = (Obj*)reallocate(NULL, 0, size);
   object->type = type;
-  object->isMarked = false;
+  object->refCount = 0;
 
+  object->prev = NULL;
   object->next = vm.objects;
+  if (vm.objects != NULL) vm.objects->prev = object;
   vm.objects = object;
 
   #ifdef DEBUG_LOG_GC
@@ -34,6 +36,7 @@ ObjClosure* newClosure(ObjFunction* function) {
 
   ObjClosure* closure = ALLOCATE_OBJ(ObjClosure, OBJ_CLOSURE);
   closure->function = function;
+  retainObject((Obj*)function);
   closure->upvalues = upvalues;
   closure->upvalueCount = function->upvalueCount;
   return closure;
@@ -61,9 +64,8 @@ static ObjString* allocateString(char* chars, int length,
   string->chars = chars;
   string->hash = hash;
 
-  push(OBJ_VAL(string));
+  // The intern table is weak: it doesn't own a count on the string.
   tableSet(&vm.strings, string, NIL_VAL);
-  pop();
 
   return string;
 }

@@ -1,7 +1,8 @@
+#include <assert.h>
 #include <stdlib.h>
 
-#include "compiler.h"
 #include "memory.h"
+#include "table.h"
 #include "vm.h"
 
 #ifdef DEBUG_LOG_GC
@@ -9,20 +10,8 @@
 #include "debug.h"
 #endif
 
-#define GC_HEAP_GROW_FACTOR 2
-
 void* reallocate(void* pointer, size_t oldSize, size_t newSize) {
   vm.bytesAllocated += newSize - oldSize;
-
-  if (newSize > oldSize) {
-#ifdef DEBUG_STRESS_GC
-    collectGarbage();
-#endif
-
-    if (vm.bytesAllocated > vm.nextGC) {
-      collectGarbage();
-    }
-  }
 
   if (newSize == 0) {
     free(pointer);
@@ -34,71 +23,78 @@ void* reallocate(void* pointer, size_t oldSize, size_t newSize) {
   return result;
 }
 
-void markObject(Obj* object) {
+void retainObject(Obj* object) {
   if (object == NULL) return;
-  if (object->isMarked) return;
+  object->refCount++;
+}
 
-#ifdef DEBUG_LOG_GC
-  printf("%p mark ", (void*)object);
-  printValue(OBJ_VAL(object));
-  printf("\n");
-#endif
+// Objects whose count hit zero but that haven't been torn down yet.
+// Destroying an object releases its children, which can drop *their*
+// counts to zero, and so on. Doing that with native recursion would
+// overflow the C stack on a long chain of objects (a closure capturing a
+// closure capturing a closure ...), so we queue and drain iteratively.
+// Like the old gray stack, this array uses the system allocator rather
+// than reallocate() so it isn't part of the managed heap.
+static Obj** pending = NULL;
+static int pendingCount = 0;
+static int pendingCapacity = 0;
+static bool draining = false;
 
-  object->isMarked = true;
-
-  if (vm.grayCapacity < vm.grayCount + 1) {
-    vm.grayCapacity = GROW_CAPACITY(vm.grayCapacity);
-    vm.grayStack = (Obj**)realloc(vm.grayStack,
-                                  sizeof(Obj*) * vm.grayCapacity);
-
-    if (vm.grayStack == NULL) exit(1);
+static void queueDeath(Obj* object) {
+  if (pendingCapacity < pendingCount + 1) {
+    pendingCapacity = GROW_CAPACITY(pendingCapacity);
+    pending = (Obj**)realloc(pending, sizeof(Obj*) * pendingCapacity);
+    if (pending == NULL) exit(1);
   }
-
-  vm.grayStack[vm.grayCount++] = object;
+  pending[pendingCount++] = object;
 }
 
-void markValue(Value value) {
-  if (IS_OBJ(value)) markObject(AS_OBJ(value));
-}
-
-static void markArray(ValueArray* array) {
-  for (int i = 0; i < array->count; i++) {
-    markValue(array->values[i]);
-  }
-}
-
-static void blackenObject(Obj* object) {
-#ifdef DEBUG_LOG_GC
-  printf("%p blacken ", (void*)object);
-  printValue(OBJ_VAL(object));
-  printf("\n");
-#endif
-
+// Drop the references that `object` itself owns.
+static void releaseChildren(Obj* object) {
   switch (object->type) {
     case OBJ_CLOSURE: {
       ObjClosure* closure = (ObjClosure*)object;
-      markObject((Obj*)closure->function);
+      releaseObject((Obj*)closure->function);
       for (int i = 0; i < closure->upvalueCount; i++) {
-        markObject((Obj*)closure->upvalues[i]);
+        releaseObject((Obj*)closure->upvalues[i]);  // May be NULL.
       }
       break;
     }
     case OBJ_FUNCTION: {
       ObjFunction* function = (ObjFunction*)object;
-      markObject((Obj*)function->name);
-      markArray(&function->chunk.constants);
+      releaseObject((Obj*)function->name);
+      ValueArray* constants = &function->chunk.constants;
+      for (int i = 0; i < constants->count; i++) {
+        releaseValue(constants->values[i]);
+      }
       break;
     }
     case OBJ_UPVALUE:
-      markValue(((ObjUpvalue*)object)->closed);
+      // If the upvalue were still open it couldn't be dying: the VM's
+      // open-upvalue list holds a count. So this is the closed value.
+      releaseValue(((ObjUpvalue*)object)->closed);
+      break;
+    case OBJ_STRING:
+      // The intern table holds weak references, so it doesn't own a
+      // count. Remove the entry now, before the string disappears.
+      tableDelete(&vm.strings, (ObjString*)object);
       break;
     case OBJ_NATIVE:
-    case OBJ_STRING:
       break;
   }
 }
 
-static void freeObject(Obj* object) {
+static void unlinkObject(Obj* object) {
+  if (object->prev != NULL) {
+    object->prev->next = object->next;
+  } else {
+    vm.objects = object->next;
+  }
+  if (object->next != NULL) object->next->prev = object->prev;
+}
+
+// Release the object's own memory. Does not touch other objects.
+static void freeObjectMemory(Obj* object) {
 #ifdef DEBUG_LOG_GC
   printf("%p free type %d\n", (void*)object, object->type);
 #endif
@@ -132,82 +128,54 @@ static void freeObject(Obj* object) {
   }
 }
 
-static void markRoots() {
-  for (Value* slot = vm.stack; slot < vm.stackTop; slot++) {
-    markValue(*slot);
-  }
+void releaseObject(Obj* object) {
+  if (object == NULL) return;
+  assert(object->refCount > 0);
+  if (--object->refCount > 0) return;
 
-  for (int i = 0; i < vm.frameCount; i++) {
-    markObject((Obj*)vm.frames[i].closure);
-  }
+  queueDeath(object);
+  if (draining) return;  // The outer call's loop will get to it.
 
-  for (ObjUpvalue* upvalue = vm.openUpvalues;
-       upvalue != NULL;
-       upvalue = upvalue->next) {
-    markObject((Obj*)upvalue);
+  draining = true;
+  while (pendingCount > 0) {
+    Obj* dead = pending[--pendingCount];
+    releaseChildren(dead);
+    unlinkObject(dead);
+    freeObjectMemory(dead);
   }
-
-  markTable(&vm.globals);
-  markCompilerRoots();
+  draining = false;
 }
 
-static void traceReferences() {
-  while (vm.grayCount > 0) {
-    Obj* object = vm.grayStack[--vm.grayCount];
-    blackenObject(object);
-  }
-}
-
-static void sweep() {
-  Obj* previous = NULL;
-  Obj* object = vm.objects;
-  while (object != NULL) {
-    if (object->isMarked) {
-      object->isMarked = false;
-      previous = object;
-      object = object->next;
-    } else {
-      Obj* unreached = object;
-      object = object->next;
-      if (previous != NULL) {
-        previous->next = object;
-      } else {
-        vm.objects = object;
-      }
-
-      freeObject(unreached);
-    }
+void freeIfUnreferenced(Obj* object) {
+  if (object != NULL && object->refCount == 0) {
+    retainObject(object);
+    releaseObject(object);
   }
 }
 
-void collectGarbage() {
-#ifdef DEBUG_LOG_GC
-  printf("-- gc begin\n");
-  size_t before = vm.bytesAllocated;
-#endif
-
-  markRoots();
-  traceReferences();
-  tableRemoveWhite(&vm.strings);
-  sweep();
-
-  vm.nextGC = vm.bytesAllocated * GC_HEAP_GROW_FACTOR;
-
-#ifdef DEBUG_LOG_GC
-  printf("-- gc end\n");
-  printf("   collected %zu bytes (from %zu to %zu) next at %zu\n",
-         before - vm.bytesAllocated, before, vm.bytesAllocated,
-         vm.nextGC);
-#endif
-}
-
+// Called at VM shutdown. Anything still on the object list at this point
+// was never freed by reference counting: either it was kept alive by a
+// reference cycle, or it was allocated and never stored anywhere. Free
+// it all directly, without touching counts, since children may already
+// be gone.
 void freeObjects() {
+#ifdef DEBUG_LOG_GC
+  int leaked = 0;
+  for (Obj* o = vm.objects; o != NULL; o = o->next) leaked++;
+  printf("-- shutdown: %d object(s) not reclaimed by refcounting "
+         "(cycles)\n", leaked);
+#endif
+
   Obj* object = vm.objects;
   while (object != NULL) {
     Obj* next = object->next;
-    freeObject(object);
+    freeObjectMemory(object);
     object = next;
   }
+  vm.objects = NULL;
 
-  free(vm.grayStack);
+  free(pending);
+  pending = NULL;
+  pendingCount = 0;
+  pendingCapacity = 0;
 }

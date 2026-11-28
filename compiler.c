@@ -197,6 +197,7 @@ static void initCompiler(Compiler* compiler, FunctionType type) {
   if (type != TYPE_SCRIPT) {
     current->function->name = copyString(parser.previous.start,
                                          parser.previous.length);
+    retainObject((Obj*)current->function->name);                                        
   }
 
   Local* local = &current->locals[current->localCount++];
@@ -792,14 +793,13 @@ ObjFunction* compile(const char* source) {
     declaration();
   }
 
-  ObjFunction* function = endCompiler();
-  return parser.hadError ? NULL : function;
-}
-
-void markCompilerRoots() {
-  Compiler* compiler = current;
-  while (compiler != NULL) {
-    markObject((Obj*)compiler->function);
-    compiler = compiler->enclosing;
+    ObjFunction* function = endCompiler();
+  if (parser.hadError) {
+    // Nothing owns the half-built script function; reclaim it (and,
+    // through its constant table, everything it was holding).
+    freeIfUnreferenced((Obj*)function);
+    return NULL;
   }
+  return function;
+
 }
